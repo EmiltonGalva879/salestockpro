@@ -26,6 +26,14 @@ const DB = {
   _byCompany: {},   // solo administrador del sistema: key -> { companyId -> items }
   _written: {},     // solo administrador del sistema: key -> { companyId -> JSON ya guardado }
   _listeners: [],
+  _base: {},        // empresa normal: key -> últimos items conocidos EN EL SERVIDOR
+  _loaded: {},      // empresa normal: key -> true si se cargó bien desde el servidor
+  _queue: {},       // empresa normal: key -> cadena de guardados (uno a la vez por key)
+
+  _idOf(item) {
+    if (!item) return undefined;
+    return item.id !== undefined && item.id !== null ? item.id : item.companyId;
+  },
 
   async init(companyId) {
     if (this._ready) return;
@@ -35,6 +43,9 @@ const DB = {
     this._companyId = this._super ? null : String(companyId || '');
     if (!this._super && !this._companyId) throw new Error('Tu cuenta no tiene empresa asignada');
 
+    this._base = {};
+    this._loaded = {};
+    this._queue = {};
     this._dataKeys.forEach(k => { this._cache[k] = []; });
     this._cache.licenses = [];
     await this._loadAll();
@@ -86,11 +97,16 @@ const DB = {
       } else {
         for (const key of this._dataKeys) {
           const doc = await this._col(this._companyId).doc(key).get();
-          this._cache[key] = doc.exists ? ((doc.data() && doc.data().items) || []) : [];
+          const items = doc.exists ? ((doc.data() && doc.data().items) || []) : [];
+          this._cache[key] = items;
+          this._base[key] = JSON.parse(JSON.stringify(items));
+          this._loaded[key] = true;
         }
       }
     } catch (e) {
-      console.warn('[DB] No se pudieron cargar los datos:', e.message);
+      console.error('[DB] No se pudieron cargar los datos:', e);
+      // Empresa normal: NO continuar con datos vacíos (un guardado posterior borraría el servidor)
+      if (!this._super) throw new Error('No se pudieron cargar tus datos. Revisa tu conexión e inténtalo de nuevo.');
     }
   },
 
@@ -126,7 +142,12 @@ const DB = {
           this._listeners.push(this._col(this._companyId).doc(key).onSnapshot(
             doc => {
               if (doc.exists) {
-                this._cache[key] = (doc.data() && doc.data().items) || [];
+                const items = (doc.data() && doc.data().items) || [];
+                this._cache[key] = items;
+                if (!doc.metadata.hasPendingWrites) {
+                  this._base[key] = JSON.parse(JSON.stringify(items));
+                  this._loaded[key] = true;
+                }
                 refresh();
               }
             },
@@ -172,7 +193,7 @@ const DB = {
     }
 
     if (!this._super) {
-      return this._col(this._companyId).doc(key).set({ items: data }).catch(onError);
+      return this._saveMerged(key, data).catch(onError);
     }
 
     // Administrador del sistema: cada elemento va a la empresa a la que pertenece
@@ -195,6 +216,73 @@ const DB = {
       writes.push(this._col(cid).doc(key).set({ items: items }).then(() => { this._written[key][cid] = json; }));
     });
     return Promise.all(writes).catch(onError);
+  },
+
+  // Guardado SEGURO para empresas normales: en vez de sobrescribir todo el documento,
+  // calcula qué elementos agregaste / cambiaste / quitaste respecto a lo último que se leyó
+  // del servidor y aplica SOLO eso sobre lo que hay actualmente en el servidor (transacción).
+  // Así un dispositivo con datos viejos o incompletos no puede borrar lo que hizo otro.
+  _saveMerged(key, data) {
+    const run = () => this._doSaveMerged(key, data);
+    const prev = this._queue[key] || Promise.resolve();
+    const next = prev.then(run, run);
+    this._queue[key] = next.catch(() => {});
+    return next;
+  },
+
+  async _doSaveMerged(key, data) {
+    if (!this._loaded[key]) {
+      throw new Error('Los datos de "' + key + '" no se han cargado; se cancela el guardado para no borrar información.');
+    }
+    const base = this._base[key] || [];
+    const baseById = new Map();
+    let canMerge = true;
+    base.forEach(it => { const id = this._idOf(it); if (id === undefined) canMerge = false; else baseById.set(String(id), it); });
+    const newIds = new Set();
+    data.forEach(it => { const id = this._idOf(it); if (id === undefined) canMerge = false; else newIds.add(String(id)); });
+
+    const ref = this._col(this._companyId).doc(key);
+
+    // Documentos sin id (no deberían existir): se guarda completo como antes
+    if (!canMerge) {
+      await ref.set({ items: data });
+      this._base[key] = JSON.parse(JSON.stringify(data));
+      return;
+    }
+
+    const upserts = [];
+    data.forEach(it => {
+      const old = baseById.get(String(this._idOf(it)));
+      if (!old || JSON.stringify(old) !== JSON.stringify(it)) upserts.push(it);
+    });
+    const removed = new Set();
+    baseById.forEach((_, id) => { if (!newIds.has(id)) removed.add(id); });
+
+    if (!upserts.length && !removed.size) return;
+
+    const merged = await window.FB_DB.runTransaction(async tx => {
+      const snap = await tx.get(ref);
+      const server = snap.exists ? ((snap.data() && snap.data().items) || []) : [];
+      const out = [];
+      const idx = new Map();
+      server.forEach(it => {
+        const id = String(this._idOf(it));
+        if (removed.has(id)) return;
+        idx.set(id, out.length);
+        out.push(it);
+      });
+      upserts.forEach(it => {
+        const id = String(this._idOf(it));
+        if (idx.has(id)) out[idx.get(id)] = it;
+        else { idx.set(id, out.length); out.push(it); }
+      });
+      tx.set(ref, { items: out });
+      return out;
+    });
+
+    this._base[key] = JSON.parse(JSON.stringify(merged));
+    this._cache[key] = merged;
+    if (window.state) { window.state._dirty = true; render(); }
   },
 
   // Las licencias solo las administra Sistemapro; se guarda una por documento
@@ -266,6 +354,9 @@ const DB = {
     this._cache = {};
     this._byCompany = {};
     this._written = {};
+    this._base = {};
+    this._loaded = {};
+    this._queue = {};
     this._ready = false;
     this._super = false;
     this._companyId = null;

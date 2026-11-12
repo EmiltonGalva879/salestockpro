@@ -163,7 +163,7 @@ let state = {
 
 // Cambia este texto cada vez que publiques: aparece al pie del login y en la consola,
 // y sirve para comprobar qué versión está sirviendo realmente Vercel / Electron.
-const APP_VERSION = "10.0";
+const APP_VERSION = "10.2";
 console.info("[SalesStock Pro] versión", APP_VERSION);
 
 let sessionLoading = false; // evita que onAuthStateChanged interfiera mientras se registra una cuenta
@@ -871,15 +871,31 @@ function getProducts() {
   if (!state.user) return products;
   const companyId = getCompanyId();
   if (!companyId) return products;
-  if (state.search) {
-    return products.filter(
-      (p) =>
-        String(p.companyId) === companyId &&
-        (p.name.toLowerCase().includes(state.search.toLowerCase()) ||
-          p.barcode.includes(state.search)),
-    );
-  }
+  // IMPORTANTE: nunca filtrar por búsqueda aquí. Esta lista se usa para modificar
+  // stock y guardar; si estuviera filtrada, al guardar se borrarían los demás productos.
   return products.filter((p) => String(p.companyId) === companyId);
+}
+
+// Solo para mostrar en pantalla (lista de productos con buscador)
+function getSearchedProducts() {
+  const q = (state.search || "").toLowerCase();
+  const list = getProducts();
+  if (!q) return list;
+  return list.filter(
+    (p) =>
+      String(p.name || "").toLowerCase().includes(q) ||
+      String(p.barcode || "").includes(q),
+  );
+}
+
+// Guarda solo los productos modificados sobre la lista COMPLETA, sin tocar los demás
+function saveProductsMerged(changed) {
+  const all = DB.get("products");
+  changed.forEach((c) => {
+    const i = all.findIndex((p) => p.id === c.id);
+    if (i >= 0) all[i] = c;
+  });
+  DB.set("products", all);
 }
 
 function getLowStock() {
@@ -1126,10 +1142,10 @@ async function deleteSale(id) {
       p.stock += item.quantity;
     }
   });
-  DB.set("products", products);
+  saveProductsMerged(products);
   DB.set(
     "sales",
-    getSales().filter((s) => s.id !== id),
+    DB.get("sales").filter((s) => s.id !== id),
   );
   DB.set(
     "sales_fiscal",
@@ -1442,7 +1458,7 @@ const finalTotal = subtotal + interest;
       product.stock -= item.quantity;
     }
   });
-  DB.set("products", products);
+  saveProductsMerged(products);
   saveSaleToCollection(sale, receiptType);
   generateInvoice(sale);
 
@@ -1795,6 +1811,24 @@ const MARGIN_X = 8;
 const INNER_W = PAGE_W - MARGIN_X * 2;
 const FONT = "helvetica";
 const LINE_COLOR = [180, 180, 180];
+// Nombre de la empresa en el encabezado: baja el tamaño de letra si es largo para que
+// no se corte en la impresión y, si aun así no cabe, lo parte en varias líneas.
+function pdfBizName(doc, name, y) {
+  const maxW = INNER_W - 4; // margen extra de seguridad para la impresora
+  doc.setFont(FONT, "bold");
+  let size = 15;
+  doc.setFontSize(size);
+  while (size > 9 && doc.getTextWidth(name) > maxW) {
+    size -= 0.5;
+    doc.setFontSize(size);
+  }
+  const lines = doc.splitTextToSize(name, maxW);
+  const lh = size * 0.36;
+  lines.forEach((ln, i) => {
+    doc.text(ln, PAGE_W / 2, y + i * lh, { align: "center" });
+  });
+  return y + (lines.length - 1) * lh + 5;
+}
 let pdfY = 8;
 function abbreviateText(doc, text, maxWidth) {
   if (doc.getTextWidth(text) <= maxWidth) return text;
@@ -1808,6 +1842,18 @@ function pdfLine(doc, x, w, y) {
   doc.setDrawColor(...LINE_COLOR);
   doc.setLineWidth(0.4);
   doc.line(x, y, x + w, y);
+}
+// Fila de producto: la descripción se muestra COMPLETA y, si no cabe, baja a la línea de abajo.
+function pdfItemRow(doc, item, y, colQty, colDescStart, colUnit, colTotal) {
+  const pu = "$" + Math.round(item.price);
+  const tot = "$" + Math.round(item.subtotal);
+  const nameMaxW = colUnit - doc.getTextWidth(pu) - 1.5 - colDescStart;
+  const lines = doc.splitTextToSize(String(item.name || ""), nameMaxW);
+  doc.text(String(item.quantity), colQty, y + 1.5, { align: "left" });
+  doc.text(lines, colDescStart, y + 1.5, { align: "left" });
+  doc.text(pu, colUnit, y + 1.5, { align: "right" });
+  doc.text(tot, colTotal, y + 1.5, { align: "right" });
+  return y + 9 + (lines.length - 1) * 3.4;
 }
 function pdfTitle(doc, text, y) {
   doc.setFont(FONT, "bold");
@@ -1832,7 +1878,7 @@ function pdfCalcInvoiceHeight(sale) {
   const tmp = new jsPDF({ unit: "mm", format: [80, 1000] });
   let h = 10;
   h += 8;
-  if (bizName) h += 4;
+  if (bizName) h += 8; // deja espacio por si el nombre se parte en 2 líneas
   [bizRnc, bizPhone, bizEmail].forEach((v) => {
     if (v) h += 4;
   });
@@ -1863,7 +1909,7 @@ function pdfCalcReportHeight(sales) {
   const bizAddr = bizGet("bizaddress") || "";
   const bizRnc = bizGet("bizrnc") || "";
   const tmp = new jsPDF({ unit: "mm", format: [80, 1000] });
-  if (bizName) h += 4;
+  if (bizName) h += 8; // deja espacio por si el nombre se parte en 2 líneas
   [bizPhone, bizEmail].forEach((v) => {
     if (v) h += 4;
   });
@@ -1904,10 +1950,7 @@ function generateQuoteInvoice(quote) {
   const bizEmail = bizGet("bizemail") || "";
   const bizAddr = bizGet("bizaddress") || "";
 
-  doc.setFont(FONT, "bold");
-  doc.setFontSize(15);
-  doc.text(bizName, PAGE_W / 2, y, { align: "center" });
-  y += 5;
+  y = pdfBizName(doc, bizName, y);
   doc.setFont(FONT, "normal");
   doc.setFontSize(9);
   if (bizPhone) {
@@ -1978,9 +2021,9 @@ function generateQuoteInvoice(quote) {
   }
 
   doc.setFont(FONT, "bold");
-  doc.setFontSize(9);
+  doc.setFontSize(8);
   const colQty = MARGIN_X;
-  const colDescStart = MARGIN_X + 10;
+  const colDescStart = MARGIN_X + 8;
   const colUnit = MARGIN_X + INNER_W - 18;
   const colTotal = MARGIN_X + INNER_W;
   doc.text("CANT", colQty, y, { align: "left" });
@@ -1994,15 +2037,7 @@ function generateQuoteInvoice(quote) {
   doc.setFont(FONT, "normal");
   doc.setFontSize(8);
   quote.items.forEach((item) => {
-    const name = abbreviateText(doc, item.name, INNER_W - 22);
-    const lineH = 7;
-    const pu = "$" + Math.round(item.price);
-    const tot = "$" + Math.round(item.subtotal);
-    doc.text(String(item.quantity), colQty, y + 1.5, { align: "left" });
-    doc.text(name, colDescStart, y + 1.5, { align: "left" });
-    doc.text(pu, colUnit, y + 1.5, { align: "right" });
-    doc.text(tot, colTotal, y + 1.5, { align: "right" });
-    y += lineH + 2;
+    y = pdfItemRow(doc, item, y, colQty, colDescStart, colUnit, colTotal);
   });
 
   y += 1;
@@ -2059,10 +2094,7 @@ function buildInvoiceDocument(sale, pageH) {
   const bizEmail = bizGet("bizemail") || "";
   const bizAddr = bizGet("bizaddress") || "";
 
-  doc.setFont(FONT, "bold");
-  doc.setFontSize(15);
-  doc.text(bizName, PAGE_W / 2, y, { align: "center" });
-  y += 5;
+  y = pdfBizName(doc, bizName, y);
   doc.setFont(FONT, "normal");
   doc.setFontSize(9);
   if (bizPhone) {
@@ -2144,9 +2176,9 @@ function buildInvoiceDocument(sale, pageH) {
 
   // ===== TABLA DE PRODUCTOS (mismo formato que la cotización) =====
   doc.setFont(FONT, "bold");
-  doc.setFontSize(9);
+  doc.setFontSize(8);
   const colQty = MARGIN_X;
-  const colDescStart = MARGIN_X + 10;
+  const colDescStart = MARGIN_X + 8;
   const colUnit = MARGIN_X + INNER_W - 18;
   const colTotal = MARGIN_X + INNER_W;
   doc.text("CANT", colQty, y, { align: "left" });
@@ -2160,17 +2192,7 @@ function buildInvoiceDocument(sale, pageH) {
   doc.setFont(FONT, "normal");
   doc.setFontSize(8);
   sale.items.forEach((item) => {
-    const pu = "$" + Math.round(item.price);
-    const tot = "$" + Math.round(item.subtotal);
-    const lineH = 7;
-    const puWidth = doc.getTextWidth(pu);
-    const nameMaxW = colUnit - puWidth - 2 - colDescStart;
-    const name = abbreviateText(doc, item.name, nameMaxW);
-    doc.text(String(item.quantity), colQty, y + 1.5, { align: "left" });
-    doc.text(name, colDescStart, y + 1.5, { align: "left" });
-    doc.text(pu, colUnit, y + 1.5, { align: "right" });
-    doc.text(tot, colTotal, y + 1.5, { align: "right" });
-    y += lineH + 2;
+    y = pdfItemRow(doc, item, y, colQty, colDescStart, colUnit, colTotal);
   });
 
   y += 1;
@@ -2752,7 +2774,7 @@ const total = roundPeso(subtotal);
       product.stock -= item.quantity;
     }
   });
-  DB.set("products", products);
+  saveProductsMerged(products);
 
   const fiado = {
     customerName: customerName,
@@ -3031,10 +3053,10 @@ async function deleteFiado(id) {
       p.stock += item.quantity;
     }
   });
-  DB.set("products", products);
+  saveProductsMerged(products);
   DB.set(
     "fiados",
-    getFiados().filter((f) => f.id !== id),
+    DB.get("fiados").filter((f) => f.id !== id),
   );
   alert("Credito eliminado");
   render();
@@ -3256,10 +3278,7 @@ function buildFiadoDocument(fiado) {
   const bizEmail = bizGet("bizemail") || "";
   const bizAddr = bizGet("bizaddress") || "";
 
-  doc.setFont(FONT, "bold");
-  doc.setFontSize(15);
-  doc.text(bizName, PAGE_W / 2, y, { align: "center" });
-  y += 5;
+  y = pdfBizName(doc, bizName, y);
   doc.setFont(FONT, "normal");
   doc.setFontSize(9);
   if (bizPhone) {
@@ -3311,9 +3330,9 @@ function buildFiadoDocument(fiado) {
   y += 4;
 
   doc.setFont(FONT, "bold");
-  doc.setFontSize(9);
+  doc.setFontSize(8);
   const colQty = MARGIN_X;
-  const colDescStart = MARGIN_X + 10;
+  const colDescStart = MARGIN_X + 8;
   const colUnit = MARGIN_X + INNER_W - 18;
   const colTotal = MARGIN_X + INNER_W;
   doc.text("CANT", colQty, y, { align: "left" });
@@ -3327,15 +3346,7 @@ function buildFiadoDocument(fiado) {
   doc.setFont(FONT, "normal");
   doc.setFontSize(8);
   fiado.items.forEach((item) => {
-    const name = abbreviateText(doc, item.name, INNER_W - 22);
-    const lineH = 7;
-    const pu = "$" + Math.round(item.price);
-    const tot = "$" + Math.round(item.subtotal);
-    doc.text(String(item.quantity), colQty, y + 1.5, { align: "left" });
-    doc.text(name, colDescStart, y + 1.5, { align: "left" });
-    doc.text(pu, colUnit, y + 1.5, { align: "right" });
-    doc.text(tot, colTotal, y + 1.5, { align: "right" });
-    y += lineH + 2;
+    y = pdfItemRow(doc, item, y, colQty, colDescStart, colUnit, colTotal);
   });
 
   y += 1;
@@ -3409,7 +3420,21 @@ function pdfCalcInvoiceHeight(data) {
       ? 20 + data.payments.length * 4
       : 0;
   const total = 30;
-  return base + lines * 8 + header + payments + total;
+  // Espacio extra para las descripciones largas que bajan a otra línea
+  let extra = 0;
+  try {
+    const tmp = new jsPDF({ unit: "mm", format: [PAGE_W, 1000] });
+    tmp.setFont(FONT, "normal");
+    tmp.setFontSize(8);
+    const colUnit = MARGIN_X + INNER_W - 18;
+    const colDescStart = MARGIN_X + 8;
+    items.forEach((it) => {
+      const w = colUnit - tmp.getTextWidth("$" + Math.round(it.price)) - 1.5 - colDescStart;
+      const n = tmp.splitTextToSize(String(it.name || ""), w).length;
+      extra += (n - 1) * 3.4;
+    });
+  } catch (e) {}
+  return base + lines * 8 + header + payments + total + extra;
 }
 
 function renderNewFiadoModal() {
@@ -3784,7 +3809,7 @@ function onProductSearch(v) {
 window.onProductSearch = onProductSearch;
 
 function renderProducts() {
-  const products = getProducts();
+  const products = getSearchedProducts();
   return `
     <div class="header"><h1>Productos</h1><button class="btn btn-primary" onclick="state.modal={type:'product'};render()">+ Nuevo Producto</button></div>
     <div class="card" style="background:#1e293b;color:#fff;padding:20px;margin-bottom:20px">
