@@ -163,7 +163,7 @@ let state = {
 
 // Cambia este texto cada vez que publiques: aparece al pie del login y en la consola,
 // y sirve para comprobar qué versión está sirviendo realmente Vercel / Electron.
-const APP_VERSION = "10.2";
+const APP_VERSION = "10.4";
 console.info("[SalesStock Pro] versión", APP_VERSION);
 
 let sessionLoading = false; // evita que onAuthStateChanged interfiera mientras se registra una cuenta
@@ -898,6 +898,172 @@ function saveProductsMerged(changed) {
   DB.set("products", all);
 }
 
+// Lista A4 de productos con poco stock, para imprimir y saber qué comprar
+function buildLowStockDocument() {
+  const items = getLowStock()
+    .slice()
+    .sort((a, b) => a.stock - a.minStock - (b.stock - b.minStock));
+  const doc = new jsPDF({ unit: "mm", format: "a4" });
+  const PW = 210,
+    PH = 297,
+    M = 12,
+    IW = PW - M * 2;
+  const DARK = [30, 41, 59],
+    GRAY = [100, 116, 139],
+    BORDER = [203, 213, 225],
+    SOFT = [241, 245, 249],
+    RED = [220, 38, 38];
+  // Columnas: casilla, producto, código, stock, mínimo, comprar (para escribir a mano)
+  const cCheck = M + 1;
+  const cName = M + 10;
+  const cCode = M + 100;
+  const cStock = M + 148;
+  const cMin = M + 164;
+  const cBuy = M + IW;
+  const bizName = bizCustomName() || bizGet("bizname") || DEFAULT_BRAND;
+  const generatedBy = state.user ? state.user.username : "Sistema";
+  const now = new Date();
+  const dateTxt =
+    now.toLocaleDateString("es-ES") +
+    " " +
+    now.toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" });
+
+  let page = 1;
+  let y = 0;
+  function header() {
+    doc.setFillColor(...DARK);
+    doc.rect(0, 0, PW, 26, "F");
+    doc.setTextColor(255, 255, 255);
+    doc.setFont(FONT, "bold");
+    let size = 16;
+    doc.setFontSize(size);
+    while (size > 9 && doc.getTextWidth(bizName) > IW) {
+      size -= 0.5;
+      doc.setFontSize(size);
+    }
+    doc.text(bizName, M, 11);
+    doc.setFont(FONT, "normal");
+    doc.setFontSize(10);
+    doc.text("LISTA DE COMPRAS - Productos bajos de stock", M, 18);
+    doc.setFontSize(8);
+    doc.text(dateTxt + "  |  " + generatedBy, PW - M, 11, { align: "right" });
+    doc.text(items.length + " producto(s) por revisar", PW - M, 18, {
+      align: "right",
+    });
+    doc.setTextColor(0, 0, 0);
+    y = 33;
+  }
+  function tableHead() {
+    doc.setFillColor(...SOFT);
+    doc.rect(M, y - 5, IW, 8, "F");
+    doc.setFont(FONT, "bold");
+    doc.setFontSize(8);
+    doc.setTextColor(...GRAY);
+    doc.text("PRODUCTO", cName, y);
+    doc.text("CÓDIGO", cCode, y);
+    doc.text("STOCK", cStock, y, { align: "right" });
+    doc.text("MÍN.", cMin, y, { align: "right" });
+    doc.text("COMPRAR", cBuy, y, { align: "right" });
+    doc.setTextColor(0, 0, 0);
+    y += 6;
+  }
+  function footer() {
+    doc.setFont(FONT, "normal");
+    doc.setFontSize(8);
+    doc.setTextColor(...GRAY);
+    doc.text(bizName + " - Lista de compras", M, PH - 8);
+    doc.text("Página " + page, PW - M, PH - 8, { align: "right" });
+    doc.setTextColor(0, 0, 0);
+  }
+
+  header();
+  tableHead();
+  items.forEach((p) => {
+    const nameLines = doc.splitTextToSize(String(p.name || ""), cCode - cName - 3);
+    const rowH = Math.max(9, nameLines.length * 4 + 4);
+    if (y + rowH > PH - 16) {
+      footer();
+      doc.addPage();
+      page++;
+      header();
+      tableHead();
+    }
+    const top = y - 4;
+    // casilla para marcar lo ya comprado
+    doc.setDrawColor(...GRAY);
+    doc.setLineWidth(0.3);
+    doc.rect(cCheck, top + (rowH - 4) / 2, 4, 4);
+    doc.setFont(FONT, "normal");
+    doc.setFontSize(9);
+    doc.text(nameLines, cName, y);
+    doc.setFontSize(8);
+    doc.setTextColor(...GRAY);
+    doc.text(String(p.barcode || "-"), cCode, y);
+    doc.setFontSize(10);
+    doc.setFont(FONT, "bold");
+    doc.setTextColor(...(p.stock <= 0 ? RED : [0, 0, 0]));
+    doc.text(String(p.stock), cStock, y, { align: "right" });
+    doc.setFont(FONT, "normal");
+    doc.setTextColor(...GRAY);
+    doc.text(String(p.minStock), cMin, y, { align: "right" });
+    doc.setTextColor(0, 0, 0);
+    // línea para escribir la cantidad a comprar
+    doc.setDrawColor(...BORDER);
+    doc.line(cBuy - 16, y + 1, cBuy, y + 1);
+    // separador de fila
+    doc.line(M, top + rowH, M + IW, top + rowH);
+    y += rowH;
+  });
+  footer();
+  return doc;
+}
+
+function printLowStockList() {
+  if (typeof jsPDF === "undefined" && !(window.jspdf && window.jspdf.jsPDF)) {
+    alert("No se pudo cargar el generador de PDF. Revisa tu conexión.");
+    return;
+  }
+  if (!getLowStock().length) {
+    alert("No hay productos bajos de stock.");
+    return;
+  }
+  try {
+    const doc = buildLowStockDocument();
+    const url = URL.createObjectURL(doc.output("blob"));
+    const frame = document.createElement("iframe");
+    Object.assign(frame.style, {
+      position: "fixed",
+      left: "-10000px",
+      top: "0",
+      width: "400px",
+      height: "600px",
+      border: "0",
+    });
+    frame.src = url;
+    const cleanup = () =>
+      setTimeout(() => {
+        frame.remove();
+        URL.revokeObjectURL(url);
+      }, 60000);
+    frame.onload = () => {
+      setTimeout(() => {
+        try {
+          frame.contentWindow.focus();
+          frame.contentWindow.print();
+        } catch (e) {
+          window.open(url, "_blank"); // plan B: abre el PDF para imprimirlo desde ahí
+        }
+        cleanup();
+      }, 400);
+    };
+    document.body.appendChild(frame);
+  } catch (e) {
+    console.error(e);
+    alert("No se pudo generar la lista: " + e.message);
+  }
+}
+window.printLowStockList = printLowStockList;
+
 function getLowStock() {
   return getProducts().filter((p) => p.stock <= p.minStock);
 }
@@ -1185,6 +1351,21 @@ function updateCartQty(id, qty) {
     state.cart = state.cart.filter((i) => i.id !== id);
   }
   render();
+}
+
+// Cantidad escrita a mano en el carrito (vacío o inválido = se deja como estaba)
+function setCartQtyFromInput(id, raw) {
+  const n = parseInt(raw, 10);
+  const item = state.cart.find((i) => i.id === id);
+  if (!item || isNaN(n)) {
+    render();
+    return;
+  }
+  const product = getProducts().find((p) => p.id === id);
+  if (product && n > product.stock) {
+    alert("Solo hay " + product.stock + " en stock de " + product.name);
+  }
+  updateCartQty(id, n);
 }
 
 function removeFromCart(id) {
@@ -2474,6 +2655,24 @@ function render() {
   } catch (e) {}
   const lowStock = getLowStock();
   const showAlert = lowStock.length > 0 && !state.alertDismissed;
+  // Recordar posición de las listas con scroll y el campo que se está escribiendo,
+  // porque el redibujado completo los reiniciaría (el carrito volvía arriba).
+  const savedScroll = {};
+  document.querySelectorAll("[data-keep-scroll]").forEach((el) => {
+    savedScroll[el.getAttribute("data-keep-scroll")] = el.scrollTop;
+  });
+  const savedMainScroll = (document.querySelector(".main") || {}).scrollTop || 0;
+  const savedWinScroll = window.scrollY || 0;
+  let savedField = null;
+  const ae = document.activeElement;
+  if (ae && ae.id && ae.hasAttribute && ae.hasAttribute("data-keep-value")) {
+    savedField = {
+      id: ae.id,
+      value: ae.value,
+      start: ae.selectionStart,
+      end: ae.selectionEnd,
+    };
+  }
   app.innerHTML = `
     <div class="app">
       <div class="topbar">
@@ -2523,6 +2722,23 @@ function render() {
     ${state.modal ? renderModal() : ""}
     ${state.modal && state.modal.type === "newFiado" ? renderNewFiadoModal() : ""}
   `;
+  document.querySelectorAll("[data-keep-scroll]").forEach((el) => {
+    const k = el.getAttribute("data-keep-scroll");
+    if (savedScroll[k] !== undefined) el.scrollTop = savedScroll[k];
+  });
+  const mainEl = document.querySelector(".main");
+  if (mainEl && savedMainScroll) mainEl.scrollTop = savedMainScroll;
+  if (savedWinScroll) window.scrollTo(0, savedWinScroll);
+  if (savedField) {
+    const f = document.getElementById(savedField.id);
+    if (f) {
+      f.value = savedField.value;
+      f.focus();
+      try {
+        f.setSelectionRange(savedField.start, savedField.end);
+      } catch (e) {}
+    }
+  }
   hideScannerDropdownIfNotProductSearch();
 }
 
@@ -3811,7 +4027,7 @@ window.onProductSearch = onProductSearch;
 function renderProducts() {
   const products = getSearchedProducts();
   return `
-    <div class="header"><h1>Productos</h1><button class="btn btn-primary" onclick="state.modal={type:'product'};render()">+ Nuevo Producto</button></div>
+    <div class="header"><h1>Productos</h1><div style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn btn-warning" onclick="printLowStockList()" title="Imprimir en hoja A4 los productos bajos de stock">🖨️ Bajo stock (${getLowStock().length})</button><button class="btn btn-primary" onclick="state.modal={type:'product'};render()">+ Nuevo Producto</button></div></div>
     <div class="card" style="background:#1e293b;color:#fff;padding:20px;margin-bottom:20px">
       <div style="font-size:13px;margin-bottom:8px;color:#94a3b8">ESCANER DE PRODUCTOS</div>
       <div style="display:flex;gap:10px">
@@ -3882,7 +4098,7 @@ function renderSales() {
          </div>
         <div class="card" style="flex:1;overflow:hidden">
           <div class="card-header"><h2 class="card-title">Productos</h2></div>
-          <div style="padding:12px;display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px;max-height:400px;overflow-y:auto">
+          <div style="padding:12px;display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px;max-height:400px;overflow-y:auto" data-keep-scroll="prodgrid">
             ${products
               .map(
                 (p) =>
@@ -3904,7 +4120,7 @@ function renderSales() {
       </div>
       <div class="card" style="display:flex;flex-direction:column;height:100%;position:relative;z-index:901">
         <div class="card-header" style="background:#f8fafc"><h2 class="card-title">Carrito</h2></div>
-        <div style="flex:1;overflow-y:auto;padding:12px">
+        <div style="flex:1;overflow-y:auto;padding:12px" data-keep-scroll="cart">
            ${
              state.cart.length
                ? state.cart
@@ -3925,9 +4141,15 @@ function renderSales() {
                        item.id +
                        "," +
                        (item.quantity - 1) +
-                       ');render()">-</button><span style="font-size:13px; font-weight:600; min-width:16px; text-align:center">' +
+                       ');render()">-</button><input type="number" id="cartqty-' +
+                       item.id +
+                       '" data-keep-value="1" inputmode="numeric" min="0" max="' +
+                       item.stock +
+                       '" value="' +
                        item.quantity +
-                       '</span><button class="btn btn-secondary btn-sm" style="padding:4px" onclick="updateCartQty(' +
+                       '" style="width:52px;padding:4px 2px;text-align:center;font-size:13px;font-weight:600;border:1px solid #cbd5e1;border-radius:6px" onfocus="this.select()" onchange="setCartQtyFromInput(' +
+                       item.id +
+                       ',this.value)" onkeydown="if(event.key===\'Enter\'){this.blur()}"><button class="btn btn-secondary btn-sm" style="padding:4px" onclick="updateCartQty(' +
                        item.id +
                        "," +
                        (item.quantity + 1) +
