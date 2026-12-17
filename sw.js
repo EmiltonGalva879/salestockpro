@@ -1,89 +1,62 @@
-/* SalesStock Pro PWA
- * Solo almacena archivos estáticos de la aplicación.
- * No intercepta ni almacena respuestas de Firebase/Firestore/Auth.
- */
-const CACHE_PREFIX = 'salesstock-pwa-';
-const CACHE_NAME = `${CACHE_PREFIX}v1`;
-const APP_SHELL = [
-  '/',
-  '/index.html',
-  '/styles.css',
-  '/app.js',
-  '/firebase-config.js',
-  '/js/utils/formatters.js',
-  '/js/services/db.js',
-  '/js/services/firebase-auth.service.js',
-  '/manifest.json',
-  '/icons/icon-192.png',
-  '/icons/icon-512.png',
-  '/icons/icon-512-maskable.png'
+const CACHE_NAME = 'salesstock-v9';
+const ASSETS = [
+  './',
+  './index.html',
+  './styles.css',
+  './app.js',
+  './firebase-config.js',
+  './js/services/db.js',
+  './js/services/firebase-auth.service.js',
+  './manifest.json',
+  'https://cdnjs.cloudflare.com/ajax/libs/jsbarcode/3.11.6/JsBarcode.all.min.js',
+  'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js',
+  'https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js',
+  'https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js',
+  'https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js',
+  'https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js'
 ];
 
-self.addEventListener('install', event => {
-  event.waitUntil((async () => {
-    const cache = await caches.open(CACHE_NAME);
-    // Un archivo externo o una CDN caída no debe impedir instalar la PWA.
-    await Promise.all(APP_SHELL.map(async path => {
-      try {
-        const response = await fetch(path, { cache: 'reload' });
-        if (response.ok) await cache.put(path, response);
-      } catch (error) {
-        // Se continúa: la app seguirá intentando cargar el recurso desde la red.
-      }
-    }));
-    await self.skipWaiting();
-  })());
+self.addEventListener('install', (e) => {
+  e.waitUntil(
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS))
+  );
+  self.skipWaiting();
 });
 
-self.addEventListener('activate', event => {
-  event.waitUntil((async () => {
-    const keys = await caches.keys();
-    await Promise.all(keys
-      .filter(key => key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME)
-      .map(key => caches.delete(key)));
-    await self.clients.claim();
-  })());
+self.addEventListener('activate', (e) => {
+  e.waitUntil(
+    caches.keys().then((keys) => Promise.all(
+      keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))
+    ))
+  );
+  self.clients.claim();
 });
 
-self.addEventListener('fetch', event => {
-  const request = event.request;
-  if (request.method !== 'GET') return;
-
-  const url = new URL(request.url);
-  // Firebase, Google APIs, autenticación y recursos de terceros siempre van a red.
-  if (url.origin !== self.location.origin) return;
-  if (url.pathname.startsWith('/__/') || url.pathname.includes('/api/')) return;
-
-  // Navegación: primero red para recibir siempre la versión publicada más reciente.
-  if (request.mode === 'navigate') {
-    event.respondWith((async () => {
-      try {
-        const response = await fetch(request);
-        if (response.ok) {
-          const cache = await caches.open(CACHE_NAME);
-          await cache.put('/index.html', response.clone());
-        }
+self.addEventListener('fetch', (e) => {
+  if (e.request.method !== 'GET') return;
+  const url = new URL(e.request.url);
+  const isLocalAsset = url.origin === self.location.origin &&
+    (url.pathname.endsWith('.js') || url.pathname.endsWith('.html') || url.pathname === '/');
+  if (isLocalAsset) {
+    e.respondWith(
+      fetch(e.request).then((response) => {
+        const clone = response.clone();
+        caches.open(CACHE_NAME).then((cache) => cache.put(e.request, clone));
         return response;
-      } catch (error) {
-        return (await caches.match('/index.html')) || (await caches.match('/')) || Response.error();
-      }
-    })());
+      }).catch(() => caches.match(e.request))
+    );
     return;
   }
-
-  // Archivos estáticos propios: red primero y caché como respaldo offline.
-  if (/\.(?:js|css|png|svg|ico|webmanifest|json)$/i.test(url.pathname)) {
-    event.respondWith((async () => {
-      try {
-        const response = await fetch(request);
-        if (response.ok) {
-          const cache = await caches.open(CACHE_NAME);
-          await cache.put(request, response.clone());
+  e.respondWith(
+    caches.match(e.request).then((cached) => {
+      const fetched = fetch(e.request).then((response) => {
+        if (response && response.status === 200) {
+          const clone = response.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(e.request, clone));
         }
         return response;
-      } catch (error) {
-        return (await caches.match(request)) || Response.error();
-      }
-    })());
-  }
+      }).catch(() => cached);
+      return cached || fetched;
+    })
+  );
 });

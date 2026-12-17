@@ -22,7 +22,7 @@ const DB = {
   _ready: false,
   _super: false,
   _companyId: null,
-  _dataKeys: ['users', 'products', 'sales', 'sales_fiscal', 'sales_normal', 'fiados', 'settings'],
+  _dataKeys: ['users', 'products', 'sales', 'sales_fiscal', 'sales_normal', 'fiados', 'settings', 'quotes'],
   _byCompany: {},   // solo administrador del sistema: key -> { companyId -> items }
   _written: {},     // solo administrador del sistema: key -> { companyId -> JSON ya guardado }
   _listeners: [],

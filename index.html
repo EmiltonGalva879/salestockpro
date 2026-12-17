@@ -4,15 +4,6 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>SalesStock Pro - Sistema de Gestión</title>
-  <meta name="theme-color" content="#2563eb">
-  <meta name="description" content="Sistema de gestión de ventas e inventario SalesStock Pro">
-  <meta name="mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="default">
-  <meta name="apple-mobile-web-app-title" content="SalesStock">
-  <link rel="manifest" href="/manifest.json">
-  <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
-  <link rel="apple-touch-icon" href="/icons/icon-192.png">
   <link rel="stylesheet" href="styles.css">
   <style>
     @media print {
@@ -34,16 +25,6 @@
   <script src="js/services/db.js"></script>
   <script src="js/services/firebase-auth.service.js"></script>
   <script src="app.js"></script>
-  <script>
-    // El registro PWA solo se activa en hosting HTTPS (Vercel) o localhost.
-    // Electron/file:// continúa funcionando sin modificar su comportamiento.
-    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
-      window.addEventListener('load', () => {
-        navigator.serviceWorker.register('/sw.js', { scope: '/' })
-          .catch(error => console.error('[PWA] No se pudo registrar el Service Worker:', error));
-      });
-    }
-  </script>
 </body>
 </html>
 

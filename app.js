@@ -163,7 +163,7 @@ let state = {
 
 // Cambia este texto cada vez que publiques: aparece al pie del login y en la consola,
 // y sirve para comprobar qué versión está sirviendo realmente Vercel / Electron.
-const APP_VERSION = "10.4";
+const APP_VERSION = "10.6";
 console.info("[SalesStock Pro] versión", APP_VERSION);
 
 let sessionLoading = false; // evita que onAuthStateChanged interfiera mientras se registra una cuenta
@@ -1146,6 +1146,103 @@ function getSales() {
   if (!companyId) return uniqueSales;
   return uniqueSales.filter((s) => String(s.companyId) === companyId);
 }
+// ===== Numeración de facturas y cotizaciones =====
+// El "id" interno de cada venta NO cambia (es lo que usa la base de datos para no duplicar ni
+// mezclar registros). El número consecutivo vive en un campo aparte llamado "number".
+function fmtDocNumber(n) {
+  return String(n).padStart(6, "0");
+}
+function docNumberOf(doc) {
+  if (!doc) return "";
+  const n = parseInt(doc.number, 10);
+  return n > 0 ? fmtDocNumber(n) : String(doc.id);
+}
+function quoteNumberOf(q) {
+  if (!q) return "";
+  const n = parseInt(q.number, 10);
+  return n > 0 ? "COT-" + fmtDocNumber(n) : String(q.id);
+}
+function numberingCompanyId() {
+  return String((state.user && (state.user.companyId || state.user.id)) || "1");
+}
+// Una venta sin companyId (muy antigua) se considera de la empresa que la tiene cargada
+function belongsTo(d, cid) {
+  if (!d) return false;
+  if (d.companyId === undefined || d.companyId === null || d.companyId === "") return true;
+  return String(d.companyId) === cid;
+}
+const SALE_KEYS = ["sales", "sales_fiscal", "sales_normal"];
+function maxDocNumber(keys, cid) {
+  let max = 0;
+  keys.forEach((k) => {
+    DB.get(k).forEach((d) => {
+      if (belongsTo(d, cid)) {
+        const n = parseInt(d.number, 10);
+        if (n > max) max = n;
+      }
+    });
+  });
+  return max;
+}
+// Ventas antiguas sin número: se numeran una sola vez, en orden cronológico (de la más
+// vieja a la más nueva). Solo se agrega el campo "number"; no se toca nada más.
+function assignLegacyNumbers(cid) {
+  cid = String(cid || numberingCompanyId());
+  const byKey = {};
+  const missing = [];
+  const known = new Map(); // id -> número que ya tiene esa venta (si aparece repetida)
+  SALE_KEYS.forEach((k) => {
+    byKey[k] = DB.get(k);
+    byKey[k].forEach((d) => {
+      if (!belongsTo(d, cid) || d.id === undefined || d.id === null) return;
+      if (parseInt(d.number, 10) > 0) known.set(String(d.id), parseInt(d.number, 10));
+      else missing.push(d);
+    });
+  });
+  if (!missing.length) return 0;
+  let max = maxDocNumber(SALE_KEYS, cid);
+  const order = missing
+    .slice()
+    .sort(
+      (a, b) =>
+        new Date(a.created) - new Date(b.created) ||
+        String(a.id).localeCompare(String(b.id)),
+    );
+  order.forEach((d) => {
+    const key = String(d.id);
+    if (!known.has(key)) known.set(key, ++max);
+  });
+  let stamped = 0;
+  SALE_KEYS.forEach((k) => {
+    let changed = false;
+    const list = byKey[k].map((d) => {
+      if (
+        belongsTo(d, cid) && d.id !== undefined && d.id !== null &&
+        !(parseInt(d.number, 10) > 0) && known.has(String(d.id))
+      ) {
+        changed = true;
+        stamped++;
+        return { ...d, number: known.get(String(d.id)) };
+      }
+      return d;
+    });
+    if (changed) DB.set(k, list);
+  });
+  return stamped;
+}
+function nextInvoiceNumber() {
+  const cid = numberingCompanyId();
+  try {
+    assignLegacyNumbers(cid);
+  } catch (e) {
+    console.warn("[numeración]", e);
+  }
+  return maxDocNumber(SALE_KEYS, cid) + 1;
+}
+function nextQuoteNumber() {
+  return maxDocNumber(["quotes"], numberingCompanyId()) + 1;
+}
+
 function getVisibleSales() {
   const sales = getSales();
   if (!state.user) return sales;
@@ -1420,6 +1517,37 @@ function updateReceiptType() {
   const receiptType =
     document.getElementById("receipt-type")?.value || "normal";
   localStorage.setItem("salesstock_receiptType", receiptType);
+  // Mantener el tipo elegido si la pantalla se redibuja y mostrar/ocultar el campo del RNC
+  if (state.modal && state.modal.type === "payment") {
+    state.modal.receiptType = receiptType;
+  }
+  const grp = document.getElementById("customer-rnc-group");
+  if (grp) grp.style.display = receiptType === "fiscal" ? "" : "none";
+}
+
+// RNC (9 dígitos) o cédula (11 dígitos) del cliente, para comprobantes fiscales
+function cleanRnc(v) {
+  return String(v || "").replace(/\D/g, "");
+}
+function fmtRnc(v) {
+  const d = cleanRnc(v);
+  if (d.length === 9) return d.replace(/^(\d)(\d{2})(\d{5})(\d)$/, "$1-$2-$3-$4");
+  if (d.length === 11) return d.replace(/^(\d{3})(\d{7})(\d)$/, "$1-$2-$3");
+  return String(v || "");
+}
+// Lee y valida el campo. Solo se guarda si el comprobante es fiscal. Vacío = permitido.
+function readCustomerRnc(receiptType) {
+  if (receiptType !== "fiscal") return { ok: true, value: "" };
+  const raw = document.getElementById("customer-rnc")?.value || "";
+  const d = cleanRnc(raw);
+  if (!d) return { ok: true, value: "" };
+  if (d.length !== 9 && d.length !== 11) {
+    alert(
+      "El RNC debe tener 9 dígitos (o 11 si es una cédula). Revisa el número del cliente.",
+    );
+    return { ok: false, value: "" };
+  }
+  return { ok: true, value: d };
 }
 
 function updateChange() {
@@ -1568,11 +1696,14 @@ function submitSale(paymentType) {
     parseFloat(document.getElementById("paid-amount")?.value) || 0;
   const receiptType =
     document.getElementById("receipt-type")?.value || "normal";
+  const rnc = readCustomerRnc(receiptType);
+  if (!rnc.ok) return;
   state.modal = null;
   printWindow = window.open("", "_blank", "width=800,height=600");
   completeSale(paymentType, {
     customerName,
     customerPhone,
+    customerRnc: rnc.value,
     notes,
     paidAmount,
     receiptType,
@@ -1585,9 +1716,17 @@ function submitQuote() {
   const notes = document.getElementById("sale-notes")?.value || "";
   const receiptType =
     document.getElementById("receipt-type")?.value || "normal";
+  const rnc = readCustomerRnc(receiptType);
+  if (!rnc.ok) return;
   state.modal = null;
   printWindow = window.open("", "_blank", "width=800,height=600");
-  makeQuote({ customerName, customerPhone, notes, receiptType });
+  makeQuote({
+    customerName,
+    customerPhone,
+    customerRnc: rnc.value,
+    notes,
+    receiptType,
+  });
 }
 
 function completeSale(paymentType, customerData) {
@@ -1602,6 +1741,7 @@ const finalTotal = subtotal + interest;
 
   const sale = {
     id: Date.now(),
+    number: nextInvoiceNumber(),
     items: state.cart.map((i) => {
       const raw = i.price * i.quantity;
       const hiddenDiscount = i.hiddenDiscountPct || 0;
@@ -1624,6 +1764,7 @@ const finalTotal = subtotal + interest;
     userId: String(state.user.id),
     customerName: customerData.customerName || "",
     customerPhone: customerData.customerPhone || "",
+    customerRnc: customerData.customerRnc || "",
     notes: customerData.notes || "",
     paidAmount: customerData.paidAmount || 0,
     change: (customerData.paidAmount || 0) - finalTotal,
@@ -1748,6 +1889,8 @@ function makeQuote(customerData) {
   if (state.cart.length === 0) return;
   const quote = {
     id: "COT-" + Date.now(),
+    number: nextQuoteNumber(),
+    companyId: numberingCompanyId(),
     items: state.cart.map((i) => ({
       id: i.id,
       name: i.name,
@@ -1761,14 +1904,16 @@ function makeQuote(customerData) {
     userId: String(state.user.id),
     customerName: customerData.customerName || "",
     customerPhone: customerData.customerPhone || "",
+    customerRnc: customerData.customerRnc || "",
     notes: customerData.notes || "",
     receiptType: customerData.receiptType || "normal",
     created: new Date().toISOString(),
   };
+  DB.set("quotes", [...DB.get("quotes"), quote]);
   generateQuoteInvoice(quote);
   state.cart = [];
   render();
-  alert("Cotización generada: " + quote.id);
+  alert("Cotización generada: " + quoteNumberOf(quote));
 }
 
 function openCashDrawer() {
@@ -2070,6 +2215,7 @@ function pdfCalcInvoiceHeight(sale) {
   h += 4 + 16 + 4;
   if (sale.customerName) h += 5;
   if (sale.customerPhone) h += 5;
+  if (sale.customerRnc) h += 5;
   if (sale.notes) {
     const lines = tmp.splitTextToSize(sale.notes, INNER_W);
     h += lines.length * 3.5 + 4;
@@ -2154,7 +2300,7 @@ function generateQuoteInvoice(quote) {
   y = pdfTitle(doc, "COTIZACIÓN", y);
   doc.setFont(FONT, "normal");
   doc.setFontSize(9);
-  doc.text("N° " + quote.id, PAGE_W / 2, y, { align: "center" });
+  doc.text("N° " + quoteNumberOf(quote), PAGE_W / 2, y, { align: "center" });
   y += 4;
   if (quote.receiptType === "fiscal" && bizRnc) {
     doc.text("RNC: " + bizRnc, PAGE_W / 2, y, { align: "center" });
@@ -2172,13 +2318,15 @@ function generateQuoteInvoice(quote) {
   pdfLine(doc, MARGIN_X, INNER_W, y);
   y += 4;
 
-  if (quote.customerName || quote.customerPhone) {
+  if (quote.customerName || quote.customerPhone || quote.customerRnc) {
     doc.setFont(FONT, "bold");
     doc.setFontSize(9);
     doc.text("CLIENTE", MARGIN_X, y, { align: "left" });
     y += 4;
     doc.setFont(FONT, "normal");
     if (quote.customerName) y = pdfField(doc, "Nombre:", quote.customerName, y);
+    if (quote.customerRnc)
+      y = pdfField(doc, "RNC cliente:", fmtRnc(quote.customerRnc), y);
     if (quote.customerPhone)
       y = pdfField(doc, "Teléfono:", quote.customerPhone, y);
     y += 1;
@@ -2238,7 +2386,7 @@ function generateQuoteInvoice(quote) {
   y += 4;
   doc.text("Gracias por su preferencia", PAGE_W / 2, y, { align: "center" });
 
-  doc.save("cotizacion-" + quote.id + ".pdf");
+  doc.save("cotizacion-" + quoteNumberOf(quote) + ".pdf");
   if (printWindow && !printWindow.closed) {
     try {
       const blob = doc.output("blob");
@@ -2302,7 +2450,7 @@ function buildInvoiceDocument(sale, pageH) {
   );
   doc.setFont(FONT, "normal");
   doc.setFontSize(9);
-  doc.text("N° " + sale.id, PAGE_W / 2, y, { align: "center" });
+  doc.text("N° " + docNumberOf(sale), PAGE_W / 2, y, { align: "center" });
   y += 4;
   if (sale.receiptType === "fiscal" && bizRnc) {
     doc.text("RNC: " + bizRnc, PAGE_W / 2, y, { align: "center" });
@@ -2326,13 +2474,15 @@ function buildInvoiceDocument(sale, pageH) {
   pdfLine(doc, MARGIN_X, INNER_W, y);
   y += 4;
 
-  if (sale.customerName || sale.customerPhone) {
+  if (sale.customerName || sale.customerPhone || sale.customerRnc) {
     doc.setFont(FONT, "bold");
     doc.setFontSize(9);
     doc.text("CLIENTE", MARGIN_X, y, { align: "left" });
     y += 4;
     doc.setFont(FONT, "normal");
     if (sale.customerName) y = pdfField(doc, "Nombre:", sale.customerName, y);
+    if (sale.customerRnc)
+      y = pdfField(doc, "RNC cliente:", fmtRnc(sale.customerRnc), y);
     if (sale.customerPhone)
       y = pdfField(doc, "Teléfono:", sale.customerPhone, y);
     y += 1;
@@ -2442,7 +2592,7 @@ function buildInvoiceDocument(sale, pageH) {
   ticketCanvas.width = 300;
   ticketCanvas.height = 80;
   try {
-    JsBarcode(ticketCanvas, String(sale.id), {
+    JsBarcode(ticketCanvas, docNumberOf(sale), {
       format: "CODE128",
       lineColor: "#000000",
       width: 1.5,
@@ -2463,7 +2613,7 @@ function buildInvoiceDocument(sale, pageH) {
     y = ticketBarcodeY + 13;
   } catch (e) {
     doc.setFontSize(9);
-    doc.text("Factura: " + sale.id, PAGE_W / 2, ticketBarcodeY + 4, {
+    doc.text("Factura: " + docNumberOf(sale), PAGE_W / 2, ticketBarcodeY + 4, {
       align: "center",
     });
     y = ticketBarcodeY + 8;
@@ -2480,7 +2630,7 @@ function buildInvoiceDocument(sale, pageH) {
 }
 function generateInvoice(sale) {
   const doc = buildInvoiceDocument(sale);
-  doc.save("venta-" + sale.id + ".pdf");
+  doc.save("factura-" + docNumberOf(sale) + ".pdf");
   if (printWindow && !printWindow.closed) {
     try {
       const blob = doc.output("blob");
@@ -2774,7 +2924,15 @@ function renderLowStockAlert(lowStock) {
 let dbReadyPromise = null;
 function ensureDB(companyId) {
   if (!dbReadyPromise) {
-    dbReadyPromise = window.App.Services.DB.init(companyId).catch((e) => {
+    dbReadyPromise = window.App.Services.DB.init(companyId)
+      .then(() => {
+        try {
+          assignLegacyNumbers(String(companyId || "1"));
+        } catch (e) {
+          console.warn("[numeración] no se pudo numerar ventas antiguas:", e);
+        }
+      })
+      .catch((e) => {
       dbReadyPromise = null;
       throw e;
     });
@@ -3635,7 +3793,7 @@ function pdfCalcInvoiceHeight(data) {
     data.payments && data.payments.length > 0
       ? 20 + data.payments.length * 4
       : 0;
-  const total = 30;
+  const total = 30 + (data.customerRnc ? 5 : 0);
   // Espacio extra para las descripciones largas que bajan a otra línea
   let extra = 0;
   try {
@@ -3750,7 +3908,7 @@ function renderDashboard() {
                 .map(
                   (s) => `
                 <tr>
-                  <td title="${escapeHtml(s.customerName || "#" + s.id)}"><strong>${escapeHtml(s.customerName || "#" + s.id)}</strong></td>
+                  <td title="${escapeHtml(s.customerName || "#" + docNumberOf(s))}"><strong>${escapeHtml(s.customerName || "#" + docNumberOf(s))}</strong><div style="font-size:11px;color:#64748b">N° ${docNumberOf(s)}</div></td>
                   <td class="col-monto">${fmtDate(s.created)}</td>
                   <td class="col-monto">${fmtMoneyInvoice(s.subtotal || 0)}</td>
                   <td class="col-monto">${fmtMoneyInvoice(s.itbis || 0)}</td>
@@ -3851,7 +4009,7 @@ function buildSalesListHtml(sales) {
     .map(
       (s) => `
     <tr>
-      <td><strong>${s.customerName ? s.customerName : "#" + s.id}</strong></td>
+      <td><strong>${s.customerName ? s.customerName : "#" + docNumberOf(s)}</strong><div style="font-size:11px;color:#64748b">N° ${docNumberOf(s)}</div></td>
       <td>${fmtDate(s.created)}</td>
       <td>${fmtMoneyInvoice(s.subtotal || 0)}</td>
       <td>${fmtMoneyInvoice(s.itbis || 0)}</td>
@@ -3922,11 +4080,12 @@ function renderSaleInvoiceHtml(sale) {
     .join("");
 
   const clientHtml =
-    sale.customerName || sale.customerPhone
+    sale.customerName || sale.customerPhone || sale.customerRnc
       ? `
     <div class="inv-section">
       <h3>Cliente</h3>
       <div><strong>Nombre:</strong> ${sale.customerName || "-"}</div>
+      ${sale.customerRnc ? `<div><strong>RNC cliente:</strong> ${fmtRnc(sale.customerRnc)}</div>` : ""}
       <div><strong>Teléfono:</strong> ${sale.customerPhone || "-"}</div>
     </div>
   `
@@ -3965,7 +4124,7 @@ function renderSaleInvoiceHtml(sale) {
       <div>${bizPhone ? "Tel: " + bizPhone + "<br>" : ""}${bizEmail ? "Email: " + bizEmail + "<br>" : ""}${bizAddr ? "Dir: " + bizAddr : ""}</div>
     </div>
     <div class="inv-meta">
-      <div><strong>Factura N°:</strong> ${sale.id}</div>
+      <div><strong>Factura N°:</strong> ${docNumberOf(sale)}</div>
       ${sale.receiptType === "fiscal" && bizRnc ? "<div><strong>RNC:</strong> " + bizRnc + "</div>" : ""}
       <div><strong>Fecha:</strong> ${new Date(sale.created).toLocaleDateString("es-ES")} ${new Date(sale.created).toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" })}</div>
       <div><strong>Cajero:</strong> ${sale.user}</div>
@@ -4733,7 +4892,7 @@ function renderReports() {
     </div>
     <div class="card">
       <div class="card-header"><h2 class="card-title">Detalle - ${displayDate}</h2></div>
-      ${sales.length ? `<table><thead><tr><th>Cliente / ID</th><th>Hora</th><th>Productos</th><th>Total</th><th></th></tr></thead><tbody>${sales.map((s) => `<tr><td><strong>${s.customerName ? s.customerName : "#" + s.id}</strong></td><td>${new Date(s.created).toLocaleTimeString("es-ES")}</td><td>${s.items.map((i) => i.name).join(", ")}</td><td class="text-success" style="font-weight:600">${fmtMoneyInvoice(s.total)}</td><td><button class="btn btn-danger btn-sm" onclick="promptDeleteSale(${s.id})">🗑️</button></td></tr>`).join("")}</tbody><tfoot><tr style="background:#f8fafc"><td colspan="3" style="text-align:right;font-weight:600">TOTAL:</td><td class="text-success" style="font-weight:700;font-size:16px">${fmtMoneyInvoice(total)}</td><td></td></tr></tfoot></table>` : '<div class="empty">No hay ventas para esta fecha</div>'}
+      ${sales.length ? `<table><thead><tr><th>Cliente / ID</th><th>Hora</th><th>Productos</th><th>Total</th><th></th></tr></thead><tbody>${sales.map((s) => `<tr><td><strong>${s.customerName ? s.customerName : "#" + docNumberOf(s)}</strong><div style="font-size:11px;color:#64748b">N° ${docNumberOf(s)}</div></td><td>${new Date(s.created).toLocaleTimeString("es-ES")}</td><td>${s.items.map((i) => i.name).join(", ")}</td><td class="text-success" style="font-weight:600">${fmtMoneyInvoice(s.total)}</td><td><button class="btn btn-danger btn-sm" onclick="promptDeleteSale(${s.id})">🗑️</button></td></tr>`).join("")}</tbody><tfoot><tr style="background:#f8fafc"><td colspan="3" style="text-align:right;font-weight:600">TOTAL:</td><td class="text-success" style="font-weight:700;font-size:16px">${fmtMoneyInvoice(total)}</td><td></td></tr></tfoot></table>` : '<div class="empty">No hay ventas para esta fecha</div>'}
     </div>
   `;
 }
@@ -4806,16 +4965,21 @@ function renderModal() {
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:16px">
               <div class="form-group" style="margin-bottom:0">
                 <label>Nombre del Cliente</label>
-                <input type="text" id="customer-name" class="form-control" autocomplete="off" placeholder="Nombre completo">
+                <input type="text" id="customer-name" data-keep-value="1" class="form-control" autocomplete="off" placeholder="Nombre completo">
               </div>
               <div class="form-group" style="margin-bottom:0">
                 <label>Teléfono del Cliente</label>
-                <input type="text" id="customer-phone" class="form-control" autocomplete="off" placeholder="(000) 000-0000">
+                <input type="text" id="customer-phone" data-keep-value="1" class="form-control" autocomplete="off" placeholder="(000) 000-0000">
               </div>
+            </div>
+            <div class="form-group" id="customer-rnc-group" style="margin-bottom:16px;${m.receiptType === "fiscal" ? "" : "display:none"}">
+              <label>RNC o cédula del cliente (empresa que compra)</label>
+              <input type="text" id="customer-rnc" data-keep-value="1" inputmode="numeric" maxlength="13" class="form-control" autocomplete="off" placeholder="Ej: 131234567">
+              <div style="font-size:12px;color:#64748b;margin-top:4px">9 dígitos para RNC, 11 para cédula. Sale en la factura o cotización fiscal.</div>
             </div>
             <div class="form-group" style="margin-bottom:20px">
               <label>Notas</label>
-              <textarea id="sale-notes" class="form-control" rows="2" autocomplete="off" placeholder="Información adicional, instrucciones especiales..."></textarea>
+              <textarea id="sale-notes" data-keep-value="1" class="form-control" rows="2" autocomplete="off" placeholder="Información adicional, instrucciones especiales..."></textarea>
             </div>
 
             <div class="receipt-type-section">
@@ -5229,7 +5393,7 @@ function exportPDF(dateStr) {
     doc.setFont(FONT, "normal");
     doc.setFontSize(6.5);
     doc.setTextColor(...GRAY);
-    doc.text("N° " + s.id, colCli, y + 3.5 + cliLines.length * 3.8);
+    doc.text("N° " + docNumberOf(s), colCli, y + 3.5 + cliLines.length * 3.8);
 
     doc.setFontSize(7.5);
     doc.setTextColor(...DARK);
